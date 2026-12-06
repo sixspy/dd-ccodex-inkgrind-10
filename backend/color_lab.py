@@ -11,7 +11,17 @@ from pydantic import BaseModel, Field
 from backend.auth_session import require_user
 from backend.cut_stubs.slurry_barrel_source import BarrelSourceError, assert_barrel_base_ink_matches
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError, assert_swatch_before_formula_lock, swatch_delta_e
-from backend.cut_stubs.wrong_tint_reversal import TintCorrectionError, assert_correction_mode_chosen
+from backend.cut_stubs.wrong_tint_reversal import (
+    CorrectionConflictError,
+    IsolationKitError,
+    TintCorrectionError,
+    assert_correction_mode_chosen,
+    apply_full_writeoff,
+    complete_shadow_isolation,
+    create_shadow_isolation,
+    mark_isolation_kit,
+    tint_incident_views,
+)
 from backend.sqlite_boot import Database, fetch_one, get_database
 
 router = APIRouter(tags=["lab"])
@@ -169,37 +179,112 @@ class TintCorrectionBody(BaseModel):
     reason: str = Field(min_length=4, max_length=200)
 
 
+@router.get("/api/lab/tint-board")
+def tint_board(
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """色样实验室的错色标记视图：错色状态、可售投影、隔离单齐套进度与处置人。"""
+    return {"marks": tint_incident_views(db.conn)}
+
+
+class ShadowIsolationBody(BaseModel):
+    lot_id: int
+    reason: str = Field(min_length=4, max_length=200)
+
+
+class KitLineBody(BaseModel):
+    line_no: int | None = None
+
+
+@router.post("/api/lab/shadow-isolation")
+def create_shadow_isolation_route(
+    body: ShadowIsolationBody,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """乙路径第一步：错色整批迁入影子隔离匣（全部库存行入同一隔离单）。"""
+    try:
+        return create_shadow_isolation(
+            db.conn,
+            lot_id=body.lot_id,
+            reason=body.reason,
+            actor=user["username"],
+        )
+    except CorrectionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TintCorrectionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/api/lab/shadow-isolation/{order_id}/kit")
+def kit_shadow_isolation(
+    order_id: int,
+    body: KitLineBody,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """隔离单齐套清点：传 line_no 点清一行；不传则整单一键齐套。"""
+    try:
+        return mark_isolation_kit(
+            db.conn,
+            order_id=order_id,
+            line_no=body.line_no,
+            actor=user["username"],
+        )
+    except CorrectionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TintCorrectionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/api/lab/shadow-isolation/{order_id}/complete")
+def complete_shadow_isolation_route(
+    order_id: int,
+    user: dict[str, Any] = Depends(require_user),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """乙路径第二步：隔离单齐套后原子升正并摘出可售（同一事务）。"""
+    try:
+        return complete_shadow_isolation(
+            db.conn, order_id=order_id, actor=user["username"]
+        )
+    except IsolationKitError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except CorrectionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TintCorrectionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.post("/api/lab/tint-correction")
 def tint_correction(
     body: TintCorrectionBody,
     user: dict[str, Any] = Depends(require_user),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
+    """旧版统一纠正入口的兼容收编：按 mode 委托给甲/乙同一事务内核。
+
+    不再允许任何绕过事务与争用守卫的朴素改列；两种口径对同一批次互斥。
+    """
     lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
     if not lot:
         raise HTTPException(status_code=404, detail="批次不存在")
     try:
         mode = assert_correction_mode_chosen(body.mode)
+        if mode == "full_writeoff":
+            result = apply_full_writeoff(
+                db.conn, lot_id=body.lot_id, reason=body.reason, actor=user["username"]
+            )
+        else:
+            result = create_shadow_isolation(
+                db.conn, lot_id=body.lot_id, reason=body.reason, actor=user["username"]
+            )
+    except CorrectionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TintCorrectionError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db.conn.execute(
-        """
-        INSERT INTO tint_corrections(lot_id,mode,reason,created_at) VALUES(?,?,?,?)
-        """,
-        (body.lot_id, mode, body.reason, _now()),
-    )
-    if mode == "shadow_isolate":
-        db.conn.execute(
-            "UPDATE ink_lots SET board_column=?, updated_at=? WHERE id=?",
-            ("研磨中", _now(), body.lot_id),
-        )
-    else:
-        db.conn.execute(
-            "UPDATE ink_lots SET batch_archived=1, board_column=?, updated_at=? WHERE id=?",
-            ("研磨中", _now(), body.lot_id),
-        )
-    db.conn.commit()
-    return {"mode": mode, "lot_id": body.lot_id}
+    return {"mode": mode, "lot_id": body.lot_id, **result}
 
 
 @router.get("/api/lab/palette")

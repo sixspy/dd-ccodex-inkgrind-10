@@ -12,6 +12,11 @@ from backend.auth_session import require_user
 from backend.cut_stubs.fineness_block_release import FinenessGateError, assert_fineness_before_release
 from backend.cut_stubs.release_dual_stamp import DualStampError, assert_dual_stamp_on_release
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError
+from backend.cut_stubs.wrong_tint_reversal import (
+    TintCorrectionError,
+    assert_batch_actionable,
+    tint_projection_for_lot,
+)
 from backend.sqlite_boot import (
     BOARD_COLUMNS,
     Database,
@@ -78,6 +83,8 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "recent_viscosity": visc,
         "created_at": lot["created_at"],
         "updated_at": lot["updated_at"],
+        # F10：研磨看板服务自己的错色处置读模型（状态/标签/可售口径/处置人）
+        "tint": tint_projection_for_lot(conn, lot_id),
     }
 
 
@@ -204,6 +211,7 @@ def advance_lot(
     if COLUMN_ORDER[target] != COLUMN_ORDER[current] + 1:
         raise HTTPException(status_code=400, detail="只能移入下一栏")
     try:
+        assert_batch_actionable(lot, "移栏")
         assert_fineness_before_release(lot, target)
         if target in ("可调度",) and current == "已锁定配方":
             assert_dual_stamp_on_release(lot)
@@ -211,7 +219,7 @@ def advance_lot(
             sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (lot_id,))
             if not sw or not sw.get("approved"):
                 raise SwatchLockGateError("色样未比对，禁止进入已锁定配方栏")
-    except (FinenessGateError, DualStampError, SwatchLockGateError) as exc:
+    except (FinenessGateError, DualStampError, SwatchLockGateError, TintCorrectionError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     now = _now()
     db.conn.execute(
@@ -294,9 +302,10 @@ def patch_hue(
     if not lot:
         raise HTTPException(status_code=404, detail="批次不存在")
     try:
+        assert_batch_actionable(lot, "手改色相点")
         assert_hue_editable_when_open(lot)
         assert_hue_locked_when_formula_pending(lot, editing=True)
-    except (ArchivedHueError, PrelockHueError) as exc:
+    except (ArchivedHueError, PrelockHueError, TintCorrectionError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     db.conn.execute(
         """

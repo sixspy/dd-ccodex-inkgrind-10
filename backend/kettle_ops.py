@@ -14,6 +14,7 @@ from backend.cut_stubs.dual_grind_kettle_claim import KettleClaimError, assert_k
 from backend.cut_stubs.feed_solvent_same_pen import SamePenAlignError, assert_wet_and_solvent_same_pen
 from backend.cut_stubs.kettle_align_feed import KettleAlignError, assert_kettle_aligned_for_feed
 from backend.cut_stubs.solvent_valve_grind_timer import SolventValveTimerError, assert_valve_before_grind_timer
+from backend.cut_stubs.wrong_tint_reversal import TintCorrectionError, assert_batch_feed_allowed
 from backend.sqlite_boot import Database, fetch_all, fetch_one, get_database
 
 router = APIRouter(tags=["kettles"])
@@ -45,7 +46,20 @@ def list_kettles(
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
     rows = fetch_all(db.conn, "SELECT * FROM kettle_units ORDER BY kettle_no")
-    return {"kettles": [kettle_dict(r) for r in rows]}
+    kettles: list[dict[str, Any]] = []
+    for row in rows:
+        item = kettle_dict(row)
+        if row["occupied_lot_id"]:
+            occupied = fetch_one(
+                db.conn,
+                "SELECT lot_code, tint_state FROM ink_lots WHERE id=?",
+                (row["occupied_lot_id"],),
+            )
+            if occupied:
+                item["occupied_lot_code"] = occupied["lot_code"]
+                item["occupied_tint_state"] = occupied["tint_state"] or "ok"
+        kettles.append(item)
+    return {"kettles": kettles}
 
 
 @router.get("/api/kettles/{kettle_no}")
@@ -62,7 +76,17 @@ def get_kettle(
         "SELECT * FROM feed_registrations WHERE kettle_no=? ORDER BY id DESC LIMIT 10",
         (kettle_no,),
     )
-    return {"kettle": kettle_dict(row), "recent_feeds": feeds}
+    kettle = kettle_dict(row)
+    if row["occupied_lot_id"]:
+        occupied = fetch_one(
+            db.conn,
+            "SELECT lot_code, tint_state FROM ink_lots WHERE id=?",
+            (row["occupied_lot_id"],),
+        )
+        if occupied:
+            kettle["occupied_lot_code"] = occupied["lot_code"]
+            kettle["occupied_tint_state"] = occupied["tint_state"] or "ok"
+    return {"kettle": kettle, "recent_feeds": feeds}
 
 
 class FeedBody(BaseModel):
@@ -87,13 +111,21 @@ def register_feed(
     if not lot:
         raise HTTPException(status_code=404, detail="批次不存在")
     try:
+        # F10：已整批冲销 / 影子隔离（乃至已确认错调待处置）的批次禁止继续投料。
+        assert_batch_feed_allowed(lot)
         assert_kettle_aligned_for_feed(kettle)
         assert_single_channel_feed(kettle, body.channel)
         assert_wet_and_solvent_same_pen(
             body.wet_weight_g, body.solvent_reduction_g, body.same_pen_aligned
         )
         assert_kettle_not_double_claimed(kettle, body.lot_id)
-    except (KettleAlignError, DualFeedRaceError, SamePenAlignError, KettleClaimError) as exc:
+    except (
+        KettleAlignError,
+        DualFeedRaceError,
+        SamePenAlignError,
+        KettleClaimError,
+        TintCorrectionError,
+    ) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     ch = body.channel.upper()
     ch_field = "channel_a_open" if ch == "A" else "channel_b_open"
@@ -177,8 +209,9 @@ def start_grind_timer(
     if not kettle or not lot:
         raise HTTPException(status_code=404, detail="釜或批次不存在")
     try:
+        assert_batch_feed_allowed(lot)
         assert_valve_before_grind_timer(kettle)
-    except SolventValveTimerError as exc:
+    except (SolventValveTimerError, TintCorrectionError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     db.conn.execute(
         "UPDATE ink_lots SET grind_timer_started=1, updated_at=? WHERE id=?",

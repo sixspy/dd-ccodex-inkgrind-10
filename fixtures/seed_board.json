@@ -87,5 +87,6 @@
       "formula_locked": true,
       "priority": 10
     }
-  ]
+  ],
+  "ig_f10_incident": true
 }

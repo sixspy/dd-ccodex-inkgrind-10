@@ -13,8 +13,11 @@
               <span class="tag" :class="k.aligned ? 'ok' : 'warn'">对中 {{ k.aligned ? '是' : '否' }}</span>
               <span class="tag" :class="k.solvent_valve_ok ? 'ok' : 'warn'">溶剂阀</span>
               <span class="tag" :class="k.wash_complete ? 'ok' : 'warn'">清洗</span>
+              <span v-if="k.occupied_tint_state && k.occupied_tint_state !== 'ok'" class="tag warn">
+                错色封釜 {{ k.occupied_lot_code || ('#' + k.occupied_lot_id) }}
+              </span>
             </div>
-            <p class="lot-meta">占用批次 {{ k.occupied_lot_id || '空闲' }}</p>
+            <p class="lot-meta">占用批次 {{ k.occupied_lot_code || (k.occupied_lot_id || '空闲') }}<template v-if="k.occupied_tint_state && k.occupied_tint_state !== 'ok'"> · 该错色批次已处置，投料将被闸口拒绝</template></p>
             <div class="field">
               <label>批次 ID</label>
               <input v-model.number="feed.lot_id" type="number" />

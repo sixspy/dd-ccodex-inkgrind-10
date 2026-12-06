@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Generator, Iterable
 
 _CONN_LOCK = threading.Lock()
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 DEFAULT_DB = os.environ.get(
     "INKGRIND_DB",
@@ -77,6 +77,12 @@ DDL_STATEMENTS: tuple[str, ...] = (
         release_stamped INTEGER NOT NULL DEFAULT 0,
         grind_timer_started INTEGER NOT NULL DEFAULT 0,
         notes TEXT,
+        -- F10 错调色整批冲销 / 影子隔离处置投影
+        tint_state TEXT NOT NULL DEFAULT 'ok',
+        correction_mode TEXT,
+        tint_reason TEXT,
+        correction_actor TEXT,
+        corrected_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     );
@@ -188,6 +194,66 @@ DDL_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL
     );
     """,
+    # ---- F10：错调色整批冲销 / 影子隔离（inkgrind-10） ----
+    """
+    CREATE TABLE IF NOT EXISTS stock_lines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_id INTEGER NOT NULL,
+        line_no INTEGER NOT NULL,
+        stock_ref TEXT NOT NULL,
+        quantity_g REAL NOT NULL CHECK(quantity_g > 0),
+        disposition TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        UNIQUE(lot_id, line_no),
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reversal_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_id INTEGER NOT NULL,
+        line_id INTEGER,
+        line_no INTEGER NOT NULL,
+        entry_seq INTEGER NOT NULL,
+        quantity_g REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'posted',
+        reason TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS shadow_isolation_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_no TEXT NOT NULL UNIQUE,
+        lot_id INTEGER NOT NULL UNIQUE,
+        status TEXT NOT NULL,
+        total_lines INTEGER NOT NULL,
+        kit_lines INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        completed_at TEXT,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS shadow_isolation_lines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_id INTEGER NOT NULL,
+        lot_id INTEGER NOT NULL,
+        line_no INTEGER NOT NULL,
+        stock_ref TEXT NOT NULL,
+        quantity_g REAL NOT NULL,
+        kit_flag INTEGER NOT NULL DEFAULT 0,
+        in_shadow INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(order_id, line_no),
+        FOREIGN KEY (order_id) REFERENCES shadow_isolation_orders(id),
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
     """
     CREATE INDEX IF NOT EXISTS idx_lots_column ON ink_lots(board_column);
     """,
@@ -215,6 +281,21 @@ def init_database(conn: sqlite3.Connection) -> None:
             ("version", str(_SCHEMA_VERSION)),
         )
         conn.commit()
+
+
+def migrate_f10_columns(conn: sqlite3.Connection) -> None:
+    """旧库（schema<5）的 ink_lots 补 F10 处置列；新库建表时已含。"""
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(ink_lots)").fetchall()}
+    for name, decl in (
+        ("tint_state", "TEXT NOT NULL DEFAULT 'ok'"),
+        ("correction_mode", "TEXT"),
+        ("tint_reason", "TEXT"),
+        ("correction_actor", "TEXT"),
+        ("corrected_at", "TEXT"),
+    ):
+        if name not in existing:
+            conn.execute(f"ALTER TABLE ink_lots ADD COLUMN {name} {decl}")
+    conn.commit()
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -350,10 +431,16 @@ def load_seed_json(conn: sqlite3.Connection, fixtures_dir: Path | None = None) -
                 ),
             )
     conn.commit()
+    if payload.get("ig_f10_incident"):
+        # F10：复现 inkgrind-10「错色既半冲又仍可售」事故现场（幂等重建）。
+        from backend.cut_stubs.wrong_tint_reversal import seed_inkgrind10_incident
+
+        seed_inkgrind10_incident(conn)
 
 
 def ensure_bootstrap(conn: sqlite3.Connection) -> None:
     init_database(conn)
+    migrate_f10_columns(conn)
     existing = fetch_one(conn, "SELECT id FROM users WHERE username=?", ("mixer01",))
     if existing is None:
         now = _utc_now()

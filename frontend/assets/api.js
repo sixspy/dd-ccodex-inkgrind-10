@@ -112,6 +112,37 @@
         body: JSON.stringify(payload),
       });
     },
+    dispatchIncidents() {
+      return request("/api/dispatch/tint-incidents");
+    },
+    reverseTint(payload) {
+      return request("/api/dispatch/tint-reversal", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    tintBoard() {
+      return request("/api/lab/tint-board");
+    },
+    shadowIsolate(payload) {
+      return request("/api/lab/shadow-isolation", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    shadowKit(orderId, lineNo) {
+      const body = lineNo == null ? {} : { line_no: lineNo };
+      return request("/api/lab/shadow-isolation/" + orderId + "/kit", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    },
+    shadowComplete(orderId) {
+      return request("/api/lab/shadow-isolation/" + orderId + "/complete", {
+        method: "POST",
+        body: "{}",
+      });
+    },
     reportSummary() {
       return request("/api/reports/summary");
     },

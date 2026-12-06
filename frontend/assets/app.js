@@ -69,6 +69,16 @@ const LotDrawer = {
         </div>
         <p class="lot-meta">Hegman {{ lot.fineness_hegman ?? '—' }} · 试磨 {{ lot.trial_batch ? '是' : '否' }}</p>
       </div>
+      <div class="drawer-section" v-if="lot.tint && lot.tint.state !== 'ok'">
+        <h3>错色处置 · inkgrind-10 口径</h3>
+        <div class="tag-row">
+          <span class="tag" :class="lot.tint.state === 'wrong_tint' ? 'warn' : 'ok'">{{ lot.tint.label }}</span>
+          <span class="tag" :class="lot.tint.sellable ? 'warn' : 'ok'">{{ lot.tint.sellable ? '仍挂可售' : '已摘出可售' }}</span>
+          <span v-if="lot.tint.order_status" class="tag trial">隔离单 {{ lot.tint.order_status }}</span>
+        </div>
+        <p class="lot-meta" v-if="lot.tint.actor">操作人：{{ lot.tint.actor }}<template v-if="lot.tint.corrected_at"> · {{ lot.tint.corrected_at }}</template></p>
+        <p class="lot-meta" v-if="lot.tint.reason">{{ lot.tint.reason }}</p>
+      </div>
       <div class="drawer-section">
         <h3>细度录入</h3>
         <div class="field">
@@ -140,6 +150,10 @@ const MotionCard = {
         <span class="tag" :class="columnAccent(card.board_column)">{{ card.board_column }}</span>
         <span v-if="card.trial_batch" class="tag trial">试磨</span>
         <span v-if="card.formula_locked" class="tag ok">已锁配方</span>
+        <span v-if="card.tint && card.tint.state === 'wrong_tint'" class="tag warn">错调·待处置</span>
+        <span v-else-if="card.tint && card.tint.state === 'writeoff_posted'" class="tag ok">已整批冲销</span>
+        <span v-else-if="card.tint && card.tint.state === 'shadow_isolating'" class="tag trial">影子隔离中</span>
+        <span v-else-if="card.tint && card.tint.state === 'shadow_isolated'" class="tag ok">已影子隔离</span>
       </div>
       <div class="card-actions" @click.stop>
         <button class="btn primary" @click="$emit('advance')">移入下一栏</button>
